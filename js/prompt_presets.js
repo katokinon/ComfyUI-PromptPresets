@@ -30,6 +30,7 @@ const PREFIX = "[提示词预设]";
 let LIB = { workflows: {}, history_limit: HISTORY_LIMIT, counts: { presets: 0, workflows: 0 } };
 let libReady = false;
 let libPromise = null;
+let libRevision = 0;
 
 // 当前打开的浮层（全局只有一个）
 let PANEL = null;
@@ -80,29 +81,37 @@ function guessName(text) {
 /* ------------------------------------------------------------------ */
 
 async function fetchState() {
+  const revision = libRevision;
   const res = await fetch(`${API}/state`, { headers: { Accept: "application/json" } });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = await res.json();
-  if (data && data.state) {
-    LIB = data.state;
-    libReady = true;
+  const workflows = data?.state?.workflows;
+  if (!workflows || typeof workflows !== "object" || Array.isArray(workflows)) {
+    throw new Error("预设库数据格式错误");
   }
+  // 读取期间刚保存的预设或历史不能被旧快照覆盖。
+  if (revision !== libRevision) return LIB;
+  LIB = data.state;
+  libReady = true;
   return LIB;
 }
 
-function ensureLib() {
-  if (libReady) return Promise.resolve(LIB);
+// 首次加载和手动刷新共用进行中的请求，切换标签重绘面板时也不会重复读取。
+function requestState() {
   if (!libPromise) {
-    libPromise = fetchState()
-      .catch((err) => {
-        warn("读取预设库失败：", err);
-        return LIB;
-      })
-      .finally(() => {
-        libPromise = null;
-      });
+    libPromise = fetchState().finally(() => {
+      libPromise = null;
+    });
   }
   return libPromise;
+}
+
+function ensureLib() {
+  if (libReady && !libPromise) return Promise.resolve(LIB);
+  return requestState().catch((err) => {
+    warn("读取预设库失败：", err);
+    return LIB;
+  });
 }
 
 async function postJSON(path, body) {
@@ -119,6 +128,7 @@ async function postJSON(path, body) {
   }
   if (data && data.state) {
     LIB = data.state;
+    libRevision++;
     libReady = true;
   } else if (!res.ok) {
     throw new Error((data && data.error) || `HTTP ${res.status}`);
@@ -624,6 +634,7 @@ function openPanel(node, widget, anchor) {
   panel.detail = ui.detail !== false;
   panel.nodeKey = nodeKeyOf(node);
 
+  const loading = ensureLib();
   renderPanel();
   placePanel();
 
@@ -636,8 +647,8 @@ function openPanel(node, widget, anchor) {
   if (PANEL.raf) cancelAnimationFrame(PANEL.raf);
   PANEL.raf = requestAnimationFrame(tick);
 
-  ensureLib().then(() => {
-    if (PANEL) renderPanel();
+  loading.then(() => {
+    if (PANEL === panel) renderPanel();
   });
 }
 
@@ -670,6 +681,25 @@ function renderPanel() {
   // 头部
   const head = el("div", "pp-head");
   head.appendChild(el("div", "pp-title", "提示词预设"));
+  const refresh = el("button", "pp-op", libPromise ? "读取中" : "刷新");
+  refresh.type = "button";
+  refresh.title = "重新读取服务器上的预设数据";
+  refresh.disabled = !!libPromise;
+  refresh.onclick = async (ev) => {
+    ev.stopPropagation();
+    if (refresh.disabled || libPromise) return;
+    const panel = PANEL;
+    refresh.disabled = true;
+    refresh.textContent = "读取中";
+    try {
+      await requestState();
+    } catch (err) {
+      warn("刷新预设库失败：", err);
+      if (PANEL === panel) window.alert("刷新预设库失败，请稍后重试。");
+    }
+    if (PANEL === panel) renderPanel();
+  };
+  head.appendChild(refresh);
   const x = el("div", "pp-x", "✕");
   x.title = "关闭";
   x.onclick = closePanel;
@@ -1054,6 +1084,7 @@ async function sendHistory(wfKey, items) {
         }
         wf.history = wf.history || {};
         wf.history[nodeKey] = data.items;
+        libRevision++;
         LIB.counts = LIB.counts || { presets: 0, workflows: 0 };
         LIB.counts.workflows = Object.keys(LIB.workflows).length;
 
